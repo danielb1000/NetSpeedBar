@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <deque>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -26,10 +27,12 @@ namespace {
 constexpr wchar_t kAppName[]        = L"NetSpeedBar";
 constexpr wchar_t kHostClass[]      = L"NetSpeedBarHost";
 constexpr wchar_t kWidgetClass[]    = L"NetSpeedBarWidget";
+constexpr wchar_t kCardClass[]      = L"NetSpeedBarCard";
 constexpr wchar_t kRegKey[]         = L"Software\\NetSpeedBar";
 constexpr wchar_t kRunRegKey[]      = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kMutexName[]      = L"Local\\NetSpeedBar_SingleInstance";
 
+constexpr size_t kHistoryMax        = 120;
 constexpr UINT WM_TRAYICON          = WM_APP + 10;
 constexpr UINT_PTR kTimerSample     = 1;
 constexpr UINT_PTR kTimerLayout     = 2;
@@ -88,15 +91,24 @@ struct PrevSample {
     bool seen         = false;
 };
 
+struct HistorySample {
+    double downBps = 0.0;
+    double upBps   = 0.0;
+    double ramPct  = 0.0;
+};
+
 HINSTANCE g_inst                 = nullptr;
 HWND g_hostWnd                   = nullptr;
 HWND g_taskbar                   = nullptr;
 HWND g_widgetWnd                 = nullptr;
 HWND g_tooltipWnd                = nullptr;
+HWND g_cardWnd                   = nullptr;
 UINT g_taskbarCreatedMsg         = 0;
 bool g_lightTheme                = false;
 bool g_hover                     = false;
 bool g_trayAdded                 = false;
+bool g_cardVisible               = false;
+ULONGLONG g_cardClosedTick       = 0;
 int g_dpi                        = 96;
 SIZE g_widgetSize                = {};
 SIZE g_lastPlacedSize            = {};
@@ -106,6 +118,7 @@ bool g_widgetVisible             = false;
 
 Settings g_settings;
 NetStats g_stats;
+std::deque<HistorySample> g_history;
 std::unordered_map<UINT64, PrevSample> g_prevIf;
 LARGE_INTEGER g_qpcFreq          = {};
 LARGE_INTEGER g_lastQpc          = {};
@@ -115,6 +128,8 @@ ComPtr<ID2D1Factory> g_d2dFactory;
 ComPtr<IDWriteFactory> g_dwFactory;
 ComPtr<ID2D1DCRenderTarget> g_dcTarget;
 ComPtr<IDWriteTextFormat> g_textFmt;
+ComPtr<IDWriteTextFormat> g_cardTitleFmt;
+ComPtr<IDWriteTextFormat> g_cardSmallFmt;
 ComPtr<IDWriteTypography> g_tabularTypo;
 int g_cachedFmtDpi               = 0;
 
@@ -298,6 +313,15 @@ void SampleNetwork() {
         g_stats.ramUsedBytes  = (ms.ullTotalPhys >= ms.ullAvailPhys) ? (ms.ullTotalPhys - ms.ullAvailPhys) : 0;
         g_stats.hasRam        = true;
     }
+
+    HistorySample hs{};
+    hs.downBps = g_stats.downBps;
+    hs.upBps   = g_stats.upBps;
+    hs.ramPct  = g_stats.hasRam ? static_cast<double>(g_stats.ramPercent) : 0.0;
+    g_history.push_back(hs);
+    while (g_history.size() > kHistoryMax) {
+        g_history.pop_front();
+    }
 }
 
 std::wstring FormatRamValue() {
@@ -334,8 +358,10 @@ bool EnsureD2DResources() {
             g_tabularTypo->AddFontFeature(feat);
         }
     }
-    if (!g_textFmt || g_cachedFmtDpi != g_dpi) {
+    if (!g_textFmt || !g_cardTitleFmt || !g_cardSmallFmt || g_cachedFmtDpi != g_dpi) {
         g_textFmt.Reset();
+        g_cardTitleFmt.Reset();
+        g_cardSmallFmt.Reset();
         const wchar_t* chosenFont = L"Segoe UI";
         ComPtr<IDWriteFontCollection> sysFonts;
         if (SUCCEEDED(g_dwFactory->GetSystemFontCollection(sysFonts.GetAddressOf()))) {
@@ -345,11 +371,22 @@ bool EnsureD2DResources() {
                 chosenFont = L"Segoe UI Variable Text";
             }
         }
-        float fontSize = static_cast<float>(Px(11));
         if (FAILED(g_dwFactory->CreateTextFormat(
                 chosenFont, nullptr,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                fontSize, L"", g_textFmt.GetAddressOf()))) {
+                static_cast<float>(Px(11)), L"", g_textFmt.GetAddressOf()))) {
+            return false;
+        }
+        if (FAILED(g_dwFactory->CreateTextFormat(
+                chosenFont, nullptr,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                static_cast<float>(Px(13)), L"", g_cardTitleFmt.GetAddressOf()))) {
+            return false;
+        }
+        if (FAILED(g_dwFactory->CreateTextFormat(
+                chosenFont, nullptr,
+                DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                static_cast<float>(Px(10)), L"", g_cardSmallFmt.GetAddressOf()))) {
             return false;
         }
         g_cachedFmtDpi = g_dpi;
@@ -599,6 +636,383 @@ void UpdateTooltipText() {
     ti.uId      = reinterpret_cast<UINT_PTR>(g_widgetWnd);
     ti.lpszText = const_cast<wchar_t*>(text.c_str());
     SendMessageW(g_tooltipWnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void DrawTextBox(IDWriteTextFormat* fmt, const std::wstring& text, float x, float y, float w, float h,
+                 DWRITE_TEXT_ALIGNMENT align, ID2D1SolidColorBrush* brush) {
+    if (!fmt || text.empty()) return;
+    ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(g_dwFactory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
+                                                fmt, std::max(1.0f, w), std::max(1.0f, h), layout.GetAddressOf()))) {
+        if (g_tabularTypo) {
+            layout->SetTypography(g_tabularTypo.Get(), DWRITE_TEXT_RANGE{ 0, static_cast<UINT32>(text.size()) });
+        }
+        layout->SetTextAlignment(align);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        g_dcTarget->DrawTextLayout(D2D1::Point2F(x, y), layout.Get(), brush);
+    }
+}
+
+template <typename Fn>
+void DrawSeries(const D2D1_RECT_F& plot, double maxVal, Fn getVal,
+                D2D1_COLOR_F lineCol, float fillAlpha) {
+    const size_t n = g_history.size();
+    if (n == 0 || maxVal <= 0.0) return;
+
+    float plotW = plot.right - plot.left;
+    float plotH = plot.bottom - plot.top;
+    if (plotW <= 2.0f || plotH <= 2.0f) return;
+
+    float stepX = plotW / static_cast<float>(kHistoryMax > 1 ? (kHistoryMax - 1) : 1);
+    auto ptAt = [&](size_t idx) -> D2D1_POINT_2F {
+        float x = plot.right - static_cast<float>(n - 1 - idx) * stepX;
+        double norm = std::clamp(getVal(g_history[idx]) / maxVal, 0.0, 1.0);
+        float y = plot.bottom - static_cast<float>(norm) * (plotH - 2.0f) - 1.0f;
+        return D2D1::Point2F(x, y);
+    };
+
+    ComPtr<ID2D1SolidColorBrush> lineBrush, fillBrush;
+    D2D1_COLOR_F fillCol = lineCol;
+    fillCol.a = fillAlpha;
+    if (FAILED(g_dcTarget->CreateSolidColorBrush(lineCol, lineBrush.GetAddressOf()))) return;
+    if (FAILED(g_dcTarget->CreateSolidColorBrush(fillCol, fillBrush.GetAddressOf()))) return;
+
+    if (n == 1) {
+        D2D1_POINT_2F p = ptAt(0);
+        g_dcTarget->FillEllipse(D2D1::Ellipse(p, 2.0f, 2.0f), lineBrush.Get());
+        return;
+    }
+
+    ComPtr<ID2D1PathGeometry> fillGeo, lineGeo;
+    if (FAILED(g_d2dFactory->CreatePathGeometry(fillGeo.GetAddressOf()))) return;
+    if (FAILED(g_d2dFactory->CreatePathGeometry(lineGeo.GetAddressOf()))) return;
+
+    ComPtr<ID2D1GeometrySink> fillSink, lineSink;
+    if (SUCCEEDED(fillGeo->Open(fillSink.GetAddressOf())) &&
+        SUCCEEDED(lineGeo->Open(lineSink.GetAddressOf()))) {
+        D2D1_POINT_2F p0 = ptAt(0);
+        fillSink->BeginFigure(D2D1::Point2F(p0.x, plot.bottom), D2D1_FIGURE_BEGIN_FILLED);
+        fillSink->AddLine(p0);
+        lineSink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+
+        for (size_t i = 1; i < n; ++i) {
+            D2D1_POINT_2F p = ptAt(i);
+            fillSink->AddLine(p);
+            lineSink->AddLine(p);
+        }
+
+        D2D1_POINT_2F pLast = ptAt(n - 1);
+        fillSink->AddLine(D2D1::Point2F(pLast.x, plot.bottom));
+        fillSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+        fillSink->Close();
+        lineSink->Close();
+
+        g_dcTarget->FillGeometry(fillGeo.Get(), fillBrush.Get());
+        g_dcTarget->DrawGeometry(lineGeo.Get(), lineBrush.Get(), static_cast<float>(Px(15)) / 10.0f);
+    }
+}
+
+void HideCard() {
+    if (g_cardWnd && g_cardVisible) {
+        ShowWindow(g_cardWnd, SW_HIDE);
+        g_cardVisible = false;
+        g_cardClosedTick = GetTickCount64();
+    }
+}
+
+double NiceRateCeiling(double peakBps, bool bitsMode) {
+    double target = peakBps * 1.05;
+    if (bitsMode) {
+        // Steps in bytes/sec matching clean Mbps / Gbps numbers (125000 B/s = 1 Mbps).
+        static constexpr double kStepsMbps[] = { 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000 };
+        for (double m : kStepsMbps) {
+            double bps = m * 125000.0;
+            if (bps >= target) return bps;
+        }
+        return target;
+    }
+    static constexpr double kStepsKB[] = { 100, 200, 500, 1024, 2048, 5120, 10240, 20480, 51200,
+                                           102400, 204800, 512000, 1048576, 2097152, 5242880, 10485760 };
+    for (double kb : kStepsKB) {
+        double bps = kb * 1024.0;
+        if (bps >= target) return bps;
+    }
+    return target;
+}
+
+void DrawPlotGrid(const D2D1_RECT_F& plot, ID2D1SolidColorBrush* gridBrush) {
+    float w = plot.right - plot.left;
+    float h = plot.bottom - plot.top;
+    // Horizontal 50% line
+    g_dcTarget->DrawLine(D2D1::Point2F(plot.left, plot.top + h * 0.5f),
+                         D2D1::Point2F(plot.right, plot.top + h * 0.5f), gridBrush, 1.0f);
+    // Vertical 30s interval lines (-90s, -60s, -30s)
+    for (int i = 1; i <= 3; ++i) {
+        float x = plot.left + w * (static_cast<float>(i) * 0.25f);
+        g_dcTarget->DrawLine(D2D1::Point2F(x, plot.top), D2D1::Point2F(x, plot.bottom), gridBrush, 1.0f);
+    }
+}
+
+void PaintCard() {
+    if (!g_cardWnd || !g_cardVisible) return;
+    if (g_taskbar) {
+        UINT barDpi = GetDpiForWindow(g_taskbar);
+        if (barDpi > 0) g_dpi = static_cast<int>(barDpi);
+    }
+    if (!EnsureD2DResources()) return;
+
+    int W = Px(364);
+    int H = Px(274);
+
+    POINT dstPt{ 100, 100 };
+    if (g_widgetWnd && IsWindowVisible(g_widgetWnd)) {
+        RECT wr{};
+        GetWindowRect(g_widgetWnd, &wr);
+        HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetMonitorInfoW(mon, &mi)) {
+            int gap = Px(8);
+            int x = (wr.left + wr.right - W) / 2;
+            x = std::clamp(x, static_cast<int>(mi.rcWork.left + Px(8)),
+                           static_cast<int>(mi.rcWork.right - W - Px(8)));
+            bool taskbarTop = (wr.top - mi.rcMonitor.top) < (mi.rcMonitor.bottom - wr.bottom);
+            int y = taskbarTop ? (wr.bottom + gap) : (wr.top - H - gap);
+            y = std::clamp(y, static_cast<int>(mi.rcWork.top + Px(8)),
+                           static_cast<int>(mi.rcWork.bottom - H - Px(8)));
+            dstPt = POINT{ x, y };
+        }
+    }
+
+    HDC screenDC = GetDC(nullptr);
+    if (!screenDC) return;
+    HDC memDC = CreateCompatibleDC(screenDC);
+    if (!memDC) {
+        ReleaseDC(nullptr, screenDC);
+        return;
+    }
+
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = W;
+    bi.bmiHeader.biHeight      = -H;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(memDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp) {
+        DeleteDC(memDC);
+        ReleaseDC(nullptr, screenDC);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(memDC, bmp);
+
+    RECT bindRc{ 0, 0, W, H };
+    if (SUCCEEDED(g_dcTarget->BindDC(memDC, &bindRc))) {
+        g_dcTarget->BeginDraw();
+        g_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+
+        D2D1_COLOR_F bgCol     = g_lightTheme ? D2D1::ColorF(0.97f, 0.97f, 0.97f, 0.97f) : D2D1::ColorF(0.13f, 0.13f, 0.13f, 0.96f);
+        D2D1_COLOR_F borderCol = g_lightTheme ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.12f)    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f);
+        D2D1_COLOR_F boxCol    = g_lightTheme ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.035f)   : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f);
+        D2D1_COLOR_F gridCol   = g_lightTheme ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f)    : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
+        D2D1_COLOR_F textCol   = g_lightTheme ? D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.95f) : D2D1::ColorF(0.96f, 0.96f, 0.96f, 0.96f);
+        D2D1_COLOR_F mutedCol  = g_lightTheme ? D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.58f) : D2D1::ColorF(0.96f, 0.96f, 0.96f, 0.58f);
+        D2D1_COLOR_F downCol   = g_lightTheme ? D2D1::ColorF(0.00f, 0.37f, 0.72f, 0.98f) : D2D1::ColorF(0.38f, 0.80f, 1.00f, 0.98f);
+        D2D1_COLOR_F upCol     = g_lightTheme ? D2D1::ColorF(0.06f, 0.48f, 0.06f, 0.98f) : D2D1::ColorF(0.42f, 0.80f, 0.37f, 0.98f);
+        D2D1_COLOR_F ramCol    = g_lightTheme ? D2D1::ColorF(0.42f, 0.24f, 0.68f, 0.98f) : D2D1::ColorF(0.75f, 0.62f, 1.00f, 0.98f);
+        if (g_stats.hasRam && g_stats.ramPercent >= 85) {
+            ramCol = g_lightTheme ? D2D1::ColorF(0.77f, 0.17f, 0.11f, 0.98f) : D2D1::ColorF(1.00f, 0.50f, 0.42f, 0.98f);
+        }
+
+        ComPtr<ID2D1SolidColorBrush> bgBrush, borderBrush, boxBrush, gridBrush, textBrush, mutedBrush, downBrush, upBrush, ramBrush;
+        if (SUCCEEDED(g_dcTarget->CreateSolidColorBrush(bgCol, bgBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(borderCol, borderBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(boxCol, boxBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(gridCol, gridBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(textCol, textBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(mutedCol, mutedBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(downCol, downBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(upCol, upBrush.GetAddressOf())) &&
+            SUCCEEDED(g_dcTarget->CreateSolidColorBrush(ramCol, ramBrush.GetAddressOf()))) {
+
+            float pad = static_cast<float>(Px(14));
+            float radius = static_cast<float>(Px(10));
+            D2D1_ROUNDED_RECT cardRR{
+                D2D1::RectF(0.5f, 0.5f, static_cast<float>(W) - 0.5f, static_cast<float>(H) - 0.5f),
+                radius, radius
+            };
+            g_dcTarget->FillRoundedRectangle(cardRR, bgBrush.Get());
+            g_dcTarget->DrawRoundedRectangle(cardRR, borderBrush.Get(), 1.0f);
+
+            float innerW = static_cast<float>(W) - pad * 2.0f;
+            float yAxisW = static_cast<float>(Px(56));
+            float axisGap = static_cast<float>(Px(6));
+            float plotX = pad + yAxisW + axisGap;
+            float plotW = static_cast<float>(W) - pad - plotX;
+            float y = static_cast<float>(Px(11));
+
+            // Header: Adapter name + window span
+            std::wstring title = g_stats.adapter.empty() ? L"Network & Memory" : g_stats.adapter;
+            DrawTextBox(g_cardTitleFmt.Get(), title, pad, y, innerW * 0.72f, static_cast<float>(Px(20)),
+                        DWRITE_TEXT_ALIGNMENT_LEADING, textBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"Last 120s", pad, y, innerW, static_cast<float>(Px(20)),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            y += static_cast<float>(Px(22));
+
+            // Network speed subheader
+            double rawPeak = 0.0;
+            for (const auto& s : g_history) {
+                rawPeak = std::max({ rawPeak, s.downBps, s.upBps });
+            }
+            double scaleMax = NiceRateCeiling(rawPeak, g_settings.unitBits);
+
+            std::wstring downTxt = L"↓ " + FormatRate(g_stats.downBps, g_settings.unitBits);
+            std::wstring upTxt   = L"↑ " + FormatRate(g_stats.upBps, g_settings.unitBits);
+            std::wstring peakTxt = L"Peak: " + FormatRate(rawPeak, g_settings.unitBits);
+            DrawTextBox(g_textFmt.Get(), downTxt, pad, y, innerW * 0.34f, static_cast<float>(Px(16)),
+                        DWRITE_TEXT_ALIGNMENT_LEADING, downBrush.Get());
+            DrawTextBox(g_textFmt.Get(), upTxt, pad + innerW * 0.34f, y, innerW * 0.34f, static_cast<float>(Px(16)),
+                        DWRITE_TEXT_ALIGNMENT_LEADING, upBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), peakTxt, pad, y, innerW, static_cast<float>(Px(16)),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            y += static_cast<float>(Px(19));
+
+            // Network plot box + Y-axis labels
+            float netPlotH = static_cast<float>(Px(76));
+            D2D1_RECT_F netPlot = D2D1::RectF(plotX, y, plotX + plotW, y + netPlotH);
+            D2D1_ROUNDED_RECT netBox{ netPlot, static_cast<float>(Px(6)), static_cast<float>(Px(6)) };
+            g_dcTarget->FillRoundedRectangle(netBox, boxBrush.Get());
+            DrawPlotGrid(netPlot, gridBrush.Get());
+
+            float lblH = static_cast<float>(Px(13));
+            DrawTextBox(g_cardSmallFmt.Get(), FormatRate(scaleMax, g_settings.unitBits),
+                        pad, netPlot.top - Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), FormatRate(scaleMax * 0.5, g_settings.unitBits),
+                        pad, netPlot.top + netPlotH * 0.5f - lblH * 0.5f, yAxisW, lblH,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"0",
+                        pad, netPlot.bottom - lblH + Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+
+            D2D1_RECT_F netDraw = D2D1::RectF(netPlot.left + 2.0f, netPlot.top + 3.0f,
+                                              netPlot.right - 2.0f, netPlot.bottom - 2.0f);
+            g_dcTarget->PushAxisAlignedClip(netPlot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.downBps; }, downCol, 0.18f);
+            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.upBps; }, upCol, 0.14f);
+            g_dcTarget->PopAxisAlignedClip();
+            g_dcTarget->DrawRoundedRectangle(netBox, gridBrush.Get(), 1.0f);
+            y += netPlotH + static_cast<float>(Px(4));
+
+            // Session totals line
+            std::wstring sessTxt = L"Session:  ↓ " + FormatTotalBytes(g_stats.totalDown) +
+                                   L"   ↑ " + FormatTotalBytes(g_stats.totalUp);
+            DrawTextBox(g_cardSmallFmt.Get(), sessTxt, plotX, y, plotW, static_cast<float>(Px(14)),
+                        DWRITE_TEXT_ALIGNMENT_LEADING, mutedBrush.Get());
+            y += static_cast<float>(Px(22));
+
+            // RAM subheader
+            wchar_t ramLeft[48] = {};
+            wchar_t ramRight[48] = {};
+            if (g_stats.hasRam) {
+                double usedGb  = static_cast<double>(g_stats.ramUsedBytes)  / (1024.0 * 1024.0 * 1024.0);
+                double totalGb = static_cast<double>(g_stats.ramTotalBytes) / (1024.0 * 1024.0 * 1024.0);
+                swprintf_s(ramLeft, L"RAM  %lu%%", static_cast<unsigned long>(g_stats.ramPercent));
+                swprintf_s(ramRight, L"%.1f / %.1f GB", usedGb, totalGb);
+            } else {
+                wcscpy_s(ramLeft, L"RAM  --");
+            }
+            DrawTextBox(g_textFmt.Get(), ramLeft, pad, y, innerW * 0.5f, static_cast<float>(Px(16)),
+                        DWRITE_TEXT_ALIGNMENT_LEADING, ramBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), ramRight, pad, y, innerW, static_cast<float>(Px(16)),
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            y += static_cast<float>(Px(19));
+
+            // RAM plot box + Y-axis labels
+            float ramPlotH = static_cast<float>(Px(56));
+            D2D1_RECT_F ramPlot = D2D1::RectF(plotX, y, plotX + plotW, y + ramPlotH);
+            D2D1_ROUNDED_RECT ramBox{ ramPlot, static_cast<float>(Px(6)), static_cast<float>(Px(6)) };
+            g_dcTarget->FillRoundedRectangle(ramBox, boxBrush.Get());
+            DrawPlotGrid(ramPlot, gridBrush.Get());
+
+            DrawTextBox(g_cardSmallFmt.Get(), L"100%",
+                        pad, ramPlot.top - Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"50%",
+                        pad, ramPlot.top + ramPlotH * 0.5f - lblH * 0.5f, yAxisW, lblH,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"0%",
+                        pad, ramPlot.bottom - lblH + Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+
+            D2D1_RECT_F ramDraw = D2D1::RectF(ramPlot.left + 2.0f, ramPlot.top + 3.0f,
+                                              ramPlot.right - 2.0f, ramPlot.bottom - 2.0f);
+            g_dcTarget->PushAxisAlignedClip(ramPlot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            DrawSeries(ramDraw, 100.0, [](const HistorySample& s) { return s.ramPct; }, ramCol, 0.22f);
+            g_dcTarget->PopAxisAlignedClip();
+            g_dcTarget->DrawRoundedRectangle(ramBox, gridBrush.Get(), 1.0f);
+            y += ramPlotH + static_cast<float>(Px(4));
+
+            // Shared X-axis time ticks (-120s, -90s, -60s, -30s, Now)
+            float tickH = static_cast<float>(Px(14));
+            float tickW = static_cast<float>(Px(36));
+            DrawTextBox(g_cardSmallFmt.Get(), L"-120s", plotX, y, tickW, tickH,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"-90s", plotX + plotW * 0.25f - tickW * 0.5f, y, tickW, tickH,
+                        DWRITE_TEXT_ALIGNMENT_CENTER, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"-60s", plotX + plotW * 0.50f - tickW * 0.5f, y, tickW, tickH,
+                        DWRITE_TEXT_ALIGNMENT_CENTER, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"-30s", plotX + plotW * 0.75f - tickW * 0.5f, y, tickW, tickH,
+                        DWRITE_TEXT_ALIGNMENT_CENTER, mutedBrush.Get());
+            DrawTextBox(g_cardSmallFmt.Get(), L"Now", plotX + plotW - tickW, y, tickW, tickH,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+        }
+
+        HRESULT hr = g_dcTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) {
+            g_dcTarget.Reset();
+        }
+    }
+
+    SIZE wndSz{ W, H };
+    POINT src{ 0, 0 };
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(g_cardWnd, screenDC, &dstPt, &wndSz, memDC, &src, 0, &bf, ULW_ALPHA);
+
+    SelectObject(memDC, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(memDC);
+    ReleaseDC(nullptr, screenDC);
+}
+
+void ShowCard() {
+    if (!g_cardWnd) {
+        g_cardWnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            kCardClass, L"NetSpeedBarCard",
+            WS_POPUP,
+            0, 0, 1, 1,
+            g_hostWnd, nullptr, g_inst, nullptr);
+        if (!g_cardWnd) return;
+    }
+    if (g_tooltipWnd) {
+        SendMessageW(g_tooltipWnd, TTM_POP, 0, 0);
+    }
+    g_cardVisible = true;
+    PaintCard();
+    ShowWindow(g_cardWnd, SW_SHOW);
+    SetForegroundWindow(g_cardWnd);
+}
+
+void ToggleCard() {
+    if (g_cardVisible) {
+        HideCard();
+        return;
+    }
+    if (GetTickCount64() - g_cardClosedTick < 250) {
+        return;
+    }
+    ShowCard();
 }
 
 bool CoveredByOtherSibling(HWND w) {
@@ -977,6 +1391,23 @@ void ShowContextMenu(HWND owner) {
     }
 }
 
+LRESULT CALLBACK CardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                HideCard();
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                HideCard();
+            }
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
 LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEMOVE:
@@ -993,7 +1424,11 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 PaintWidget();
             }
             return 0;
+        case WM_LBUTTONUP:
+            ToggleCard();
+            return 0;
         case WM_RBUTTONUP:
+            HideCard();
             ShowContextMenu(g_hostWnd ? g_hostWnd : hwnd);
             return 0;
         default:
@@ -1003,6 +1438,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_taskbarCreatedMsg && g_taskbarCreatedMsg != 0) {
+        HideCard();
         DestroyWidget();
         g_trayAdded = false;
         SyncTrayIcon();
@@ -1016,6 +1452,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 PaintWidget();
                 UpdateTooltipText();
                 RepositionWidget();
+                if (g_cardVisible) PaintCard();
             } else if (wParam == kTimerLayout) {
                 RepositionWidget();
             }
@@ -1023,19 +1460,29 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_SETTINGCHANGE:
             RefreshTheme();
             PaintWidget();
+            if (g_cardVisible) PaintCard();
             return 0;
         case WM_DISPLAYCHANGE:
             g_lastPos = { INT_MIN, INT_MIN };
             RepositionWidget();
+            if (g_cardVisible) PaintCard();
             return 0;
         case WM_TRAYICON:
-            if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+            if (LOWORD(lParam) == WM_LBUTTONUP) {
+                ToggleCard();
+            } else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+                HideCard();
                 ShowContextMenu(hwnd);
             }
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, kTimerSample);
             KillTimer(hwnd, kTimerLayout);
+            if (g_cardWnd) {
+                DestroyWindow(g_cardWnd);
+                g_cardWnd = nullptr;
+                g_cardVisible = false;
+            }
             DestroyWidget();
             if (g_trayAdded) {
                 NOTIFYICONDATAW nid{};
@@ -1095,6 +1542,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     wc.lpszClassName = kWidgetClass;
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW cc{};
+    cc.cbSize        = sizeof(cc);
+    cc.lpfnWndProc   = CardWndProc;
+    cc.hInstance     = hInst;
+    cc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    cc.lpszClassName = kCardClass;
+    RegisterClassExW(&cc);
+
     // Top-level hidden host window (not HWND_MESSAGE) so it receives TaskbarCreated and WM_SETTINGCHANGE.
     g_hostWnd = CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, kAppName, WS_POPUP,
                                 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
@@ -1117,6 +1572,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
 
+    g_cardSmallFmt.Reset();
+    g_cardTitleFmt.Reset();
     g_textFmt.Reset();
     g_tabularTypo.Reset();
     g_dcTarget.Reset();
