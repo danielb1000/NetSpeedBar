@@ -29,7 +29,7 @@ cl.exe /nologo /std:c++17 /O2 /EHsc /utf-8 /W4 /MT ^
 
 link.exe /nologo /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup /OPT:REF /MANIFEST:NO ^
     build\main.obj build\app.res ^
-    user32.lib gdi32.lib shell32.lib advapi32.lib iphlpapi.lib d2d1.lib dwrite.lib ole32.lib comctl32.lib ^
+    user32.lib gdi32.lib shell32.lib advapi32.lib iphlpapi.lib d2d1.lib dwrite.lib ole32.lib oleaut32.lib comctl32.lib ^
     /OUT:NetSpeedBar.exe || exit /b 1
 
 echo Built NetSpeedBar.exe

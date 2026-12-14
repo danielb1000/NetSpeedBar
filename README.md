@@ -6,7 +6,7 @@ A lightweight standalone Windows 10/11 taskbar widget that displays live downloa
 - Live download (`↓`) and upload (`↑`) speeds sampled via `GetIfTable2` (`iphlpapi.lib`), with arrows tucked right next to the unit on the right edge.
 - Live RAM usage sampled via `GlobalMemoryStatusEx`, displayed as percentage (`48%`) or used GB (`15.4 GB`).
 - Direct2D / DirectWrite layered child window (`UpdateLayeredWindow`) with tabular numerals so the width never jitters.
-- Automatic placement next to **BatteryHub** (`Left of BatteryHub` by default, or `Next to System Tray`).
+- Automatic placement next to **BatteryHub** (`Left of BatteryHub` by default, or `Next to System Tray`), including **multi-monitor taskbars** (`Shell_SecondaryTrayWnd`).
 - Automatic Windows light/dark taskbar theme tracking, per-monitor DPI scaling, and Explorer restart (`TaskbarCreated`) recovery.
 - Hover tooltip with active adapter name, session download/upload totals, and RAM usage (`used / total GB`).
 - **Left-click popup history card:** Clicking the taskbar widget (or tray icon) opens a live-updating 120-second popup card with numbered Y-axis scales, 30s time grid/ticks, and Download/Upload + RAM % line+area charts. Click outside or press `Esc` to dismiss.
@@ -14,6 +14,7 @@ A lightweight standalone Windows 10/11 taskbar widget that displays live downloa
   - **Units:** `Bytes/s (KB/s, MB/s)` or `Bits/s (Kbps, Mbps)`
   - **RAM:** Toggle `Show RAM`, `Percentage (48%)`, or `Used GB (15.4 GB)`
   - **Position:** `Left of BatteryHub` or `Next to System Tray`
+  - **Show on All Monitors:** toggle primary-only vs all taskbars
   - **Colored Accents:** toggle colored arrows/RAM label vs monochrome
   - **Show Tray Icon:** toggle notification area icon
   - **Start with Windows:** toggle `HKCU\...\Run` entry

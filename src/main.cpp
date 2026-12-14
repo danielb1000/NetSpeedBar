@@ -5,6 +5,7 @@
 #include <netioapi.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <uiautomation.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
@@ -34,6 +35,7 @@ constexpr wchar_t kMutexName[]      = L"Local\\NetSpeedBar_SingleInstance";
 
 constexpr size_t kHistoryMax        = 120;
 constexpr UINT WM_TRAYICON          = WM_APP + 10;
+constexpr UINT WM_REFRESH_LAYOUT    = WM_APP + 11;
 constexpr UINT_PTR kTimerSample     = 1;
 constexpr UINT_PTR kTimerLayout     = 2;
 constexpr UINT kTrayIconId          = 1;
@@ -46,6 +48,7 @@ enum MenuCmd : UINT {
     IDM_RAM_GB,
     IDM_POS_LEFT_BATTERY,
     IDM_POS_NEXT_TRAY,
+    IDM_ALL_MONITORS,
     IDM_COLORED_ARROWS,
     IDM_SHOW_TRAY,
     IDM_AUTOSTART,
@@ -68,6 +71,7 @@ struct Settings {
     bool showRam        = true;
     RamMode ramMode     = RamMode::Percent;
     PosMode posMode     = PosMode::LeftOfBatteryHub;
+    bool allMonitors    = true;
     bool coloredArrows  = true;
     bool showTrayIcon   = true;
 };
@@ -97,24 +101,51 @@ struct HistorySample {
     double ramPct  = 0.0;
 };
 
+struct BarWidget {
+    HWND bar          = nullptr;
+    HWND wnd          = nullptr;
+    HWND tooltip      = nullptr;
+    bool primary      = false;
+    int dpi           = 96;
+    SIZE size         = {};
+    SIZE lastPlacedSz = {};
+    POINT lastPos     = { INT_MIN, INT_MIN };
+    int lastBarH      = 0;
+    bool visible      = false;
+    bool hover        = false;
+};
+
+struct SecondarySpan {
+    HWND bar          = nullptr;
+    bool measured     = false;
+    bool rtl          = false;
+    bool hasClock     = false;
+    int clockLeft     = 0;
+    int clockRight    = 0;
+    bool hasWidgets   = false;
+    RECT widgets      = {};
+    bool hasTasks     = false;
+    int tasksRight    = 0;
+    bool hasRtlTasks  = false;
+    int rtlTasksLeft  = 0;
+};
+
 HINSTANCE g_inst                 = nullptr;
 HWND g_hostWnd                   = nullptr;
-HWND g_taskbar                   = nullptr;
-HWND g_widgetWnd                 = nullptr;
-HWND g_tooltipWnd                = nullptr;
 HWND g_cardWnd                   = nullptr;
+HWND g_cardAnchorWnd             = nullptr;
 UINT g_taskbarCreatedMsg         = 0;
 bool g_lightTheme                = false;
-bool g_hover                     = false;
 bool g_trayAdded                 = false;
 bool g_cardVisible               = false;
 ULONGLONG g_cardClosedTick       = 0;
-int g_dpi                        = 96;
-SIZE g_widgetSize                = {};
-SIZE g_lastPlacedSize            = {};
-POINT g_lastPos                  = { INT_MIN, INT_MIN };
-int g_lastBarH                   = 0;
-bool g_widgetVisible             = false;
+std::vector<BarWidget> g_widgets;
+
+SRWLOCK g_spanLock               = SRWLOCK_INIT;
+std::vector<SecondarySpan> g_secSpans;
+HANDLE g_uiaThread               = nullptr;
+HANDLE g_uiaWake                 = nullptr;
+volatile LONG g_uiaStop          = 0;
 
 Settings g_settings;
 NetStats g_stats;
@@ -133,7 +164,7 @@ ComPtr<IDWriteTextFormat> g_cardSmallFmt;
 ComPtr<IDWriteTypography> g_tabularTypo;
 int g_cachedFmtDpi               = 0;
 
-int Px(int dp, int dpi = g_dpi) {
+int Px(int dp, int dpi = 96) {
     return MulDiv(dp, dpi > 0 ? dpi : 96, 96);
 }
 
@@ -157,6 +188,7 @@ void LoadSettings() {
     g_settings.ramMode       = (rm == 1) ? RamMode::UsedGB : RamMode::Percent;
     DWORD pm                 = ReadRegDword(HKEY_CURRENT_USER, kRegKey, L"PosMode", 0);
     g_settings.posMode       = (pm == 1) ? PosMode::NextToTray : PosMode::LeftOfBatteryHub;
+    g_settings.allMonitors   = ReadRegDword(HKEY_CURRENT_USER, kRegKey, L"AllMonitors", 1) != 0;
     g_settings.coloredArrows = ReadRegDword(HKEY_CURRENT_USER, kRegKey, L"ColoredArrows", 1) != 0;
     g_settings.showTrayIcon  = ReadRegDword(HKEY_CURRENT_USER, kRegKey, L"ShowTrayIcon", 1) != 0;
 }
@@ -336,7 +368,7 @@ std::wstring FormatRamValue() {
     return buf;
 }
 
-bool EnsureD2DResources() {
+bool EnsureD2DResources(int dpi) {
     if (!g_d2dFactory) {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2dFactory.GetAddressOf()))) return false;
     }
@@ -358,7 +390,7 @@ bool EnsureD2DResources() {
             g_tabularTypo->AddFontFeature(feat);
         }
     }
-    if (!g_textFmt || !g_cardTitleFmt || !g_cardSmallFmt || g_cachedFmtDpi != g_dpi) {
+    if (!g_textFmt || !g_cardTitleFmt || !g_cardSmallFmt || g_cachedFmtDpi != dpi) {
         g_textFmt.Reset();
         g_cardTitleFmt.Reset();
         g_cardSmallFmt.Reset();
@@ -374,32 +406,32 @@ bool EnsureD2DResources() {
         if (FAILED(g_dwFactory->CreateTextFormat(
                 chosenFont, nullptr,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                static_cast<float>(Px(11)), L"", g_textFmt.GetAddressOf()))) {
+                static_cast<float>(Px(11, dpi)), L"", g_textFmt.GetAddressOf()))) {
             return false;
         }
         if (FAILED(g_dwFactory->CreateTextFormat(
                 chosenFont, nullptr,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                static_cast<float>(Px(13)), L"", g_cardTitleFmt.GetAddressOf()))) {
+                static_cast<float>(Px(13, dpi)), L"", g_cardTitleFmt.GetAddressOf()))) {
             return false;
         }
         if (FAILED(g_dwFactory->CreateTextFormat(
                 chosenFont, nullptr,
                 DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                static_cast<float>(Px(10)), L"", g_cardSmallFmt.GetAddressOf()))) {
+                static_cast<float>(Px(10, dpi)), L"", g_cardSmallFmt.GetAddressOf()))) {
             return false;
         }
-        g_cachedFmtDpi = g_dpi;
+        g_cachedFmtDpi = dpi;
     }
     return true;
 }
 
-float MeasureStringWidth(const std::wstring& s) {
-    if (!EnsureD2DResources() || !g_textFmt) return static_cast<float>(Px(64));
+float MeasureStringWidth(const std::wstring& s, int dpi) {
+    if (!EnsureD2DResources(dpi) || !g_textFmt) return static_cast<float>(Px(64, dpi));
     ComPtr<IDWriteTextLayout> layout;
     if (FAILED(g_dwFactory->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()),
                                              g_textFmt.Get(), 1000.0f, 100.0f, layout.GetAddressOf()))) {
-        return static_cast<float>(Px(64));
+        return static_cast<float>(Px(64, dpi));
     }
     if (g_tabularTypo) {
         layout->SetTypography(g_tabularTypo.Get(), DWRITE_TEXT_RANGE{ 0, static_cast<UINT32>(s.size()) });
@@ -420,26 +452,26 @@ struct LayoutMetrics {
     float arrowGap  = 0.0f;
 };
 
-LayoutMetrics ComputeLayoutMetrics(int barHeight) {
+LayoutMetrics ComputeLayoutMetrics(int barHeight, int dpi) {
     LayoutMetrics lm{};
-    float padX = static_cast<float>(Px(7));
+    float padX = static_cast<float>(Px(7, dpi));
 
     float netValW = g_settings.unitBits
-        ? std::max({ MeasureStringWidth(L"99.9 Mbps"), MeasureStringWidth(L"999 Kbps"), MeasureStringWidth(L"1.00 Gbps") })
-        : std::max({ MeasureStringWidth(L"99.9 MB/s"), MeasureStringWidth(L"999 KB/s"), MeasureStringWidth(L"1.00 GB/s") });
-    lm.arrowW   = std::max(MeasureStringWidth(L"↓"), MeasureStringWidth(L"↑"));
-    lm.arrowGap = static_cast<float>(Px(3));
+        ? std::max({ MeasureStringWidth(L"99.9 Mbps", dpi), MeasureStringWidth(L"999 Kbps", dpi), MeasureStringWidth(L"1.00 Gbps", dpi) })
+        : std::max({ MeasureStringWidth(L"99.9 MB/s", dpi), MeasureStringWidth(L"999 KB/s", dpi), MeasureStringWidth(L"1.00 GB/s", dpi) });
+    lm.arrowW   = std::max(MeasureStringWidth(L"↓", dpi), MeasureStringWidth(L"↑", dpi));
+    lm.arrowGap = static_cast<float>(Px(3, dpi));
     float netW  = std::ceil(netValW + lm.arrowGap + lm.arrowW);
 
     float curX = padX;
     if (g_settings.showRam) {
         const wchar_t* worstRam = (g_settings.ramMode == RamMode::UsedGB) ? L"99.9 GB" : L"100%";
-        float ramW = std::ceil(std::max(MeasureStringWidth(L"RAM"), MeasureStringWidth(worstRam)));
+        float ramW = std::ceil(std::max(MeasureStringWidth(L"RAM", dpi), MeasureStringWidth(worstRam, dpi)));
         lm.ramLeft  = curX;
         lm.ramRight = curX + ramW;
-        curX        = lm.ramRight + static_cast<float>(Px(6));
+        curX        = lm.ramRight + static_cast<float>(Px(6, dpi));
         lm.sepX     = curX;
-        curX       += static_cast<float>(Px(7));
+        curX       += static_cast<float>(Px(7, dpi));
     }
 
     lm.netLeft  = curX;
@@ -447,7 +479,7 @@ LayoutMetrics ComputeLayoutMetrics(int barHeight) {
     curX        = lm.netRight + padX;
 
     lm.total.cx = static_cast<int>(std::ceil(curX));
-    lm.total.cy = std::max(barHeight, Px(30));
+    lm.total.cy = std::max(barHeight, Px(30, dpi));
     return lm;
 }
 
@@ -473,17 +505,18 @@ void DrawNetRow(const wchar_t* arrow, const std::wstring& value, const LayoutMet
     DrawCenteredLine(arrow, valRight + lm.arrowGap, lm.netRight, yTop, rowH, DWRITE_TEXT_ALIGNMENT_CENTER, arrowBrush);
 }
 
-void PaintWidget() {
-    if (!g_widgetWnd || !g_taskbar) return;
+void PaintBarWidget(BarWidget& w) {
+    if (!w.wnd || !w.bar) return;
     RECT barRect{};
-    if (!GetWindowRect(g_taskbar, &barRect)) return;
+    if (!GetWindowRect(w.bar, &barRect)) return;
     int barH = std::max(1, static_cast<int>(barRect.bottom - barRect.top));
 
-    UINT barDpi = GetDpiForWindow(g_taskbar);
-    if (barDpi > 0) g_dpi = static_cast<int>(barDpi);
-    if (!EnsureD2DResources()) return;
+    UINT barDpi = GetDpiForWindow(w.bar);
+    int dpi = barDpi > 0 ? static_cast<int>(barDpi) : 96;
+    w.dpi = dpi;
+    if (!EnsureD2DResources(dpi)) return;
 
-    LayoutMetrics lm = ComputeLayoutMetrics(barH);
+    LayoutMetrics lm = ComputeLayoutMetrics(barH, dpi);
     SIZE sz = lm.total;
     if (sz.cx <= 0 || sz.cy <= 0) return;
 
@@ -518,17 +551,17 @@ void PaintWidget() {
         // Alpha = 1/255 keeps the entire rectangle hit-testable for hover and right-click while visually invisible.
         g_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f / 255.0f));
 
-        if (g_hover) {
+        if (w.hover) {
             ComPtr<ID2D1SolidColorBrush> hoverBrush;
             D2D1_COLOR_F hc = g_lightTheme
                 ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f)
                 : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f);
             if (SUCCEEDED(g_dcTarget->CreateSolidColorBrush(hc, hoverBrush.GetAddressOf()))) {
-                float marginX = static_cast<float>(Px(1));
-                float marginY = static_cast<float>(Px(4));
+                float marginX = static_cast<float>(Px(1, dpi));
+                float marginY = static_cast<float>(Px(4, dpi));
                 D2D1_ROUNDED_RECT rr{
                     D2D1::RectF(marginX, marginY, static_cast<float>(sz.cx) - marginX, static_cast<float>(sz.cy) - marginY),
-                    static_cast<float>(Px(5)), static_cast<float>(Px(5))
+                    static_cast<float>(Px(5, dpi)), static_cast<float>(Px(5, dpi))
                 };
                 g_dcTarget->FillRoundedRectangle(rr, hoverBrush.Get());
             }
@@ -571,7 +604,7 @@ void PaintWidget() {
             SUCCEEDED(g_dcTarget->CreateSolidColorBrush(ramLblCol, ramLblBrush.GetAddressOf())) &&
             SUCCEEDED(g_dcTarget->CreateSolidColorBrush(ramValCol, ramValBrush.GetAddressOf())) &&
             SUCCEEDED(g_dcTarget->CreateSolidColorBrush(sepCol, sepBrush.GetAddressOf()))) {
-            float rowH = static_cast<float>(Px(14));
+            float rowH = static_cast<float>(Px(14, dpi));
             float totalH = rowH * 2.0f;
             float yStart = (static_cast<float>(sz.cy) - totalH) * 0.5f;
 
@@ -580,8 +613,8 @@ void PaintWidget() {
                 DrawCenteredLine(FormatRamValue(), lm.ramLeft, lm.ramRight, yStart + rowH, rowH,
                                  DWRITE_TEXT_ALIGNMENT_CENTER, ramValBrush.Get());
 
-                float sepTop = yStart + static_cast<float>(Px(4));
-                float sepBot = yStart + totalH - static_cast<float>(Px(4));
+                float sepTop = yStart + static_cast<float>(Px(4, dpi));
+                float sepBot = yStart + totalH - static_cast<float>(Px(4, dpi));
                 g_dcTarget->DrawLine(D2D1::Point2F(lm.sepX, sepTop), D2D1::Point2F(lm.sepX, sepBot),
                                      sepBrush.Get(), 1.0f);
             }
@@ -602,8 +635,8 @@ void PaintWidget() {
     SIZE wndSz{ sz.cx, sz.cy };
     POINT src{ 0, 0 };
     BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-    if (UpdateLayeredWindow(g_widgetWnd, screenDC, nullptr, &wndSz, memDC, &src, 0, &bf, ULW_ALPHA)) {
-        g_widgetSize = sz;
+    if (UpdateLayeredWindow(w.wnd, screenDC, nullptr, &wndSz, memDC, &src, 0, &bf, ULW_ALPHA)) {
+        w.size = sz;
     }
 
     SelectObject(memDC, oldBmp);
@@ -612,8 +645,13 @@ void PaintWidget() {
     ReleaseDC(nullptr, screenDC);
 }
 
-void UpdateTooltipText() {
-    if (!g_tooltipWnd || !g_widgetWnd) return;
+void PaintAllWidgets() {
+    for (auto& w : g_widgets) {
+        PaintBarWidget(w);
+    }
+}
+
+std::wstring BuildTooltipString() {
     std::wstring adapterLine = g_stats.adapter.empty() ? L"No active adapter" : g_stats.adapter;
     std::wstring text = adapterLine +
         L"\r\nDown: " + FormatRate(g_stats.downBps, g_settings.unitBits) +
@@ -628,14 +666,25 @@ void UpdateTooltipText() {
                    static_cast<unsigned long>(g_stats.ramPercent), usedGb, totalGb);
         text += ramBuf;
     }
+    return text;
+}
 
+void UpdateBarTooltip(BarWidget& w, const std::wstring& text) {
+    if (!w.tooltip || !w.wnd) return;
     TOOLINFOW ti{};
     ti.cbSize   = sizeof(ti);
     ti.uFlags   = TTF_IDISHWND;
-    ti.hwnd     = g_widgetWnd;
-    ti.uId      = reinterpret_cast<UINT_PTR>(g_widgetWnd);
+    ti.hwnd     = w.wnd;
+    ti.uId      = reinterpret_cast<UINT_PTR>(w.wnd);
     ti.lpszText = const_cast<wchar_t*>(text.c_str());
-    SendMessageW(g_tooltipWnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+    SendMessageW(w.tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void UpdateAllTooltips() {
+    std::wstring text = BuildTooltipString();
+    for (auto& w : g_widgets) {
+        UpdateBarTooltip(w, text);
+    }
 }
 
 void DrawTextBox(IDWriteTextFormat* fmt, const std::wstring& text, float x, float y, float w, float h,
@@ -655,7 +704,7 @@ void DrawTextBox(IDWriteTextFormat* fmt, const std::wstring& text, float x, floa
 
 template <typename Fn>
 void DrawSeries(const D2D1_RECT_F& plot, double maxVal, Fn getVal,
-                D2D1_COLOR_F lineCol, float fillAlpha) {
+                D2D1_COLOR_F lineCol, float fillAlpha, int dpi) {
     const size_t n = g_history.size();
     if (n == 0 || maxVal <= 0.0) return;
 
@@ -710,7 +759,7 @@ void DrawSeries(const D2D1_RECT_F& plot, double maxVal, Fn getVal,
         lineSink->Close();
 
         g_dcTarget->FillGeometry(fillGeo.Get(), fillBrush.Get());
-        g_dcTarget->DrawGeometry(lineGeo.Get(), lineBrush.Get(), static_cast<float>(Px(15)) / 10.0f);
+        g_dcTarget->DrawGeometry(lineGeo.Get(), lineBrush.Get(), static_cast<float>(Px(15, dpi)) / 10.0f);
     }
 }
 
@@ -757,30 +806,43 @@ void DrawPlotGrid(const D2D1_RECT_F& plot, ID2D1SolidColorBrush* gridBrush) {
 
 void PaintCard() {
     if (!g_cardWnd || !g_cardVisible) return;
-    if (g_taskbar) {
-        UINT barDpi = GetDpiForWindow(g_taskbar);
-        if (barDpi > 0) g_dpi = static_cast<int>(barDpi);
+    HWND anchor = g_cardAnchorWnd;
+    if ((!anchor || !IsWindow(anchor) || !IsWindowVisible(anchor)) && !g_widgets.empty()) {
+        for (const auto& w : g_widgets) {
+            if (w.wnd && IsWindowVisible(w.wnd)) {
+                anchor = w.wnd;
+                break;
+            }
+        }
     }
-    if (!EnsureD2DResources()) return;
+    int dpi = 96;
+    if (anchor && IsWindow(anchor)) {
+        UINT d = GetDpiForWindow(anchor);
+        if (d > 0) dpi = static_cast<int>(d);
+    } else if (!g_widgets.empty() && g_widgets[0].bar) {
+        UINT d = GetDpiForWindow(g_widgets[0].bar);
+        if (d > 0) dpi = static_cast<int>(d);
+    }
+    if (!EnsureD2DResources(dpi)) return;
 
-    int W = Px(364);
-    int H = Px(274);
+    int W = Px(364, dpi);
+    int H = Px(274, dpi);
 
     POINT dstPt{ 100, 100 };
-    if (g_widgetWnd && IsWindowVisible(g_widgetWnd)) {
+    if (anchor && IsWindowVisible(anchor)) {
         RECT wr{};
-        GetWindowRect(g_widgetWnd, &wr);
+        GetWindowRect(anchor, &wr);
         HMONITOR mon = MonitorFromRect(&wr, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{ sizeof(mi) };
         if (GetMonitorInfoW(mon, &mi)) {
-            int gap = Px(8);
+            int gap = Px(8, dpi);
             int x = (wr.left + wr.right - W) / 2;
-            x = std::clamp(x, static_cast<int>(mi.rcWork.left + Px(8)),
-                           static_cast<int>(mi.rcWork.right - W - Px(8)));
+            x = std::clamp(x, static_cast<int>(mi.rcWork.left + Px(8, dpi)),
+                           static_cast<int>(mi.rcWork.right - W - Px(8, dpi)));
             bool taskbarTop = (wr.top - mi.rcMonitor.top) < (mi.rcMonitor.bottom - wr.bottom);
             int y = taskbarTop ? (wr.bottom + gap) : (wr.top - H - gap);
-            y = std::clamp(y, static_cast<int>(mi.rcWork.top + Px(8)),
-                           static_cast<int>(mi.rcWork.bottom - H - Px(8)));
+            y = std::clamp(y, static_cast<int>(mi.rcWork.top + Px(8, dpi)),
+                           static_cast<int>(mi.rcWork.bottom - H - Px(8, dpi)));
             dstPt = POINT{ x, y };
         }
     }
@@ -839,8 +901,8 @@ void PaintCard() {
             SUCCEEDED(g_dcTarget->CreateSolidColorBrush(upCol, upBrush.GetAddressOf())) &&
             SUCCEEDED(g_dcTarget->CreateSolidColorBrush(ramCol, ramBrush.GetAddressOf()))) {
 
-            float pad = static_cast<float>(Px(14));
-            float radius = static_cast<float>(Px(10));
+            float pad = static_cast<float>(Px(14, dpi));
+            float radius = static_cast<float>(Px(10, dpi));
             D2D1_ROUNDED_RECT cardRR{
                 D2D1::RectF(0.5f, 0.5f, static_cast<float>(W) - 0.5f, static_cast<float>(H) - 0.5f),
                 radius, radius
@@ -849,19 +911,19 @@ void PaintCard() {
             g_dcTarget->DrawRoundedRectangle(cardRR, borderBrush.Get(), 1.0f);
 
             float innerW = static_cast<float>(W) - pad * 2.0f;
-            float yAxisW = static_cast<float>(Px(56));
-            float axisGap = static_cast<float>(Px(6));
+            float yAxisW = static_cast<float>(Px(56, dpi));
+            float axisGap = static_cast<float>(Px(6, dpi));
             float plotX = pad + yAxisW + axisGap;
             float plotW = static_cast<float>(W) - pad - plotX;
-            float y = static_cast<float>(Px(11));
+            float y = static_cast<float>(Px(11, dpi));
 
             // Header: Adapter name + window span
             std::wstring title = g_stats.adapter.empty() ? L"Network & Memory" : g_stats.adapter;
-            DrawTextBox(g_cardTitleFmt.Get(), title, pad, y, innerW * 0.72f, static_cast<float>(Px(20)),
+            DrawTextBox(g_cardTitleFmt.Get(), title, pad, y, innerW * 0.72f, static_cast<float>(Px(20, dpi)),
                         DWRITE_TEXT_ALIGNMENT_LEADING, textBrush.Get());
-            DrawTextBox(g_cardSmallFmt.Get(), L"Last 120s", pad, y, innerW, static_cast<float>(Px(20)),
+            DrawTextBox(g_cardSmallFmt.Get(), L"Last 120s", pad, y, innerW, static_cast<float>(Px(20, dpi)),
                         DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
-            y += static_cast<float>(Px(22));
+            y += static_cast<float>(Px(22, dpi));
 
             // Network speed subheader
             double rawPeak = 0.0;
@@ -873,45 +935,45 @@ void PaintCard() {
             std::wstring downTxt = L"↓ " + FormatRate(g_stats.downBps, g_settings.unitBits);
             std::wstring upTxt   = L"↑ " + FormatRate(g_stats.upBps, g_settings.unitBits);
             std::wstring peakTxt = L"Peak: " + FormatRate(rawPeak, g_settings.unitBits);
-            DrawTextBox(g_textFmt.Get(), downTxt, pad, y, innerW * 0.34f, static_cast<float>(Px(16)),
+            DrawTextBox(g_textFmt.Get(), downTxt, pad, y, innerW * 0.34f, static_cast<float>(Px(16, dpi)),
                         DWRITE_TEXT_ALIGNMENT_LEADING, downBrush.Get());
-            DrawTextBox(g_textFmt.Get(), upTxt, pad + innerW * 0.34f, y, innerW * 0.34f, static_cast<float>(Px(16)),
+            DrawTextBox(g_textFmt.Get(), upTxt, pad + innerW * 0.34f, y, innerW * 0.34f, static_cast<float>(Px(16, dpi)),
                         DWRITE_TEXT_ALIGNMENT_LEADING, upBrush.Get());
-            DrawTextBox(g_cardSmallFmt.Get(), peakTxt, pad, y, innerW, static_cast<float>(Px(16)),
+            DrawTextBox(g_cardSmallFmt.Get(), peakTxt, pad, y, innerW, static_cast<float>(Px(16, dpi)),
                         DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
-            y += static_cast<float>(Px(19));
+            y += static_cast<float>(Px(19, dpi));
 
             // Network plot box + Y-axis labels
-            float netPlotH = static_cast<float>(Px(76));
+            float netPlotH = static_cast<float>(Px(76, dpi));
             D2D1_RECT_F netPlot = D2D1::RectF(plotX, y, plotX + plotW, y + netPlotH);
-            D2D1_ROUNDED_RECT netBox{ netPlot, static_cast<float>(Px(6)), static_cast<float>(Px(6)) };
+            D2D1_ROUNDED_RECT netBox{ netPlot, static_cast<float>(Px(6, dpi)), static_cast<float>(Px(6, dpi)) };
             g_dcTarget->FillRoundedRectangle(netBox, boxBrush.Get());
             DrawPlotGrid(netPlot, gridBrush.Get());
 
-            float lblH = static_cast<float>(Px(13));
+            float lblH = static_cast<float>(Px(13, dpi));
             DrawTextBox(g_cardSmallFmt.Get(), FormatRate(scaleMax, g_settings.unitBits),
-                        pad, netPlot.top - Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+                        pad, netPlot.top - Px(2, dpi), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
             DrawTextBox(g_cardSmallFmt.Get(), FormatRate(scaleMax * 0.5, g_settings.unitBits),
                         pad, netPlot.top + netPlotH * 0.5f - lblH * 0.5f, yAxisW, lblH,
                         DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
             DrawTextBox(g_cardSmallFmt.Get(), L"0",
-                        pad, netPlot.bottom - lblH + Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+                        pad, netPlot.bottom - lblH + Px(2, dpi), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
 
             D2D1_RECT_F netDraw = D2D1::RectF(netPlot.left + 2.0f, netPlot.top + 3.0f,
                                               netPlot.right - 2.0f, netPlot.bottom - 2.0f);
             g_dcTarget->PushAxisAlignedClip(netPlot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.downBps; }, downCol, 0.18f);
-            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.upBps; }, upCol, 0.14f);
+            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.downBps; }, downCol, 0.18f, dpi);
+            DrawSeries(netDraw, scaleMax, [](const HistorySample& s) { return s.upBps; }, upCol, 0.14f, dpi);
             g_dcTarget->PopAxisAlignedClip();
             g_dcTarget->DrawRoundedRectangle(netBox, gridBrush.Get(), 1.0f);
-            y += netPlotH + static_cast<float>(Px(4));
+            y += netPlotH + static_cast<float>(Px(4, dpi));
 
             // Session totals line
             std::wstring sessTxt = L"Session:  ↓ " + FormatTotalBytes(g_stats.totalDown) +
                                    L"   ↑ " + FormatTotalBytes(g_stats.totalUp);
-            DrawTextBox(g_cardSmallFmt.Get(), sessTxt, plotX, y, plotW, static_cast<float>(Px(14)),
+            DrawTextBox(g_cardSmallFmt.Get(), sessTxt, plotX, y, plotW, static_cast<float>(Px(14, dpi)),
                         DWRITE_TEXT_ALIGNMENT_LEADING, mutedBrush.Get());
-            y += static_cast<float>(Px(22));
+            y += static_cast<float>(Px(22, dpi));
 
             // RAM subheader
             wchar_t ramLeft[48] = {};
@@ -924,38 +986,38 @@ void PaintCard() {
             } else {
                 wcscpy_s(ramLeft, L"RAM  --");
             }
-            DrawTextBox(g_textFmt.Get(), ramLeft, pad, y, innerW * 0.5f, static_cast<float>(Px(16)),
+            DrawTextBox(g_textFmt.Get(), ramLeft, pad, y, innerW * 0.5f, static_cast<float>(Px(16, dpi)),
                         DWRITE_TEXT_ALIGNMENT_LEADING, ramBrush.Get());
-            DrawTextBox(g_cardSmallFmt.Get(), ramRight, pad, y, innerW, static_cast<float>(Px(16)),
+            DrawTextBox(g_cardSmallFmt.Get(), ramRight, pad, y, innerW, static_cast<float>(Px(16, dpi)),
                         DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
-            y += static_cast<float>(Px(19));
+            y += static_cast<float>(Px(19, dpi));
 
             // RAM plot box + Y-axis labels
-            float ramPlotH = static_cast<float>(Px(56));
+            float ramPlotH = static_cast<float>(Px(56, dpi));
             D2D1_RECT_F ramPlot = D2D1::RectF(plotX, y, plotX + plotW, y + ramPlotH);
-            D2D1_ROUNDED_RECT ramBox{ ramPlot, static_cast<float>(Px(6)), static_cast<float>(Px(6)) };
+            D2D1_ROUNDED_RECT ramBox{ ramPlot, static_cast<float>(Px(6, dpi)), static_cast<float>(Px(6, dpi)) };
             g_dcTarget->FillRoundedRectangle(ramBox, boxBrush.Get());
             DrawPlotGrid(ramPlot, gridBrush.Get());
 
             DrawTextBox(g_cardSmallFmt.Get(), L"100%",
-                        pad, ramPlot.top - Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+                        pad, ramPlot.top - Px(2, dpi), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
             DrawTextBox(g_cardSmallFmt.Get(), L"50%",
                         pad, ramPlot.top + ramPlotH * 0.5f - lblH * 0.5f, yAxisW, lblH,
                         DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
             DrawTextBox(g_cardSmallFmt.Get(), L"0%",
-                        pad, ramPlot.bottom - lblH + Px(2), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
+                        pad, ramPlot.bottom - lblH + Px(2, dpi), yAxisW, lblH, DWRITE_TEXT_ALIGNMENT_TRAILING, mutedBrush.Get());
 
             D2D1_RECT_F ramDraw = D2D1::RectF(ramPlot.left + 2.0f, ramPlot.top + 3.0f,
                                               ramPlot.right - 2.0f, ramPlot.bottom - 2.0f);
             g_dcTarget->PushAxisAlignedClip(ramPlot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            DrawSeries(ramDraw, 100.0, [](const HistorySample& s) { return s.ramPct; }, ramCol, 0.22f);
+            DrawSeries(ramDraw, 100.0, [](const HistorySample& s) { return s.ramPct; }, ramCol, 0.22f, dpi);
             g_dcTarget->PopAxisAlignedClip();
             g_dcTarget->DrawRoundedRectangle(ramBox, gridBrush.Get(), 1.0f);
-            y += ramPlotH + static_cast<float>(Px(4));
+            y += ramPlotH + static_cast<float>(Px(4, dpi));
 
             // Shared X-axis time ticks (-120s, -90s, -60s, -30s, Now)
-            float tickH = static_cast<float>(Px(14));
-            float tickW = static_cast<float>(Px(36));
+            float tickH = static_cast<float>(Px(14, dpi));
+            float tickW = static_cast<float>(Px(36, dpi));
             DrawTextBox(g_cardSmallFmt.Get(), L"-120s", plotX, y, tickW, tickH,
                         DWRITE_TEXT_ALIGNMENT_LEADING, mutedBrush.Get());
             DrawTextBox(g_cardSmallFmt.Get(), L"-90s", plotX + plotW * 0.25f - tickW * 0.5f, y, tickW, tickH,
@@ -985,7 +1047,7 @@ void PaintCard() {
     ReleaseDC(nullptr, screenDC);
 }
 
-void ShowCard() {
+void ShowCard(HWND anchorWnd) {
     if (!g_cardWnd) {
         g_cardWnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -995,8 +1057,9 @@ void ShowCard() {
             g_hostWnd, nullptr, g_inst, nullptr);
         if (!g_cardWnd) return;
     }
-    if (g_tooltipWnd) {
-        SendMessageW(g_tooltipWnd, TTM_POP, 0, 0);
+    g_cardAnchorWnd = anchorWnd;
+    for (const auto& w : g_widgets) {
+        if (w.tooltip) SendMessageW(w.tooltip, TTM_POP, 0, 0);
     }
     g_cardVisible = true;
     PaintCard();
@@ -1004,15 +1067,16 @@ void ShowCard() {
     SetForegroundWindow(g_cardWnd);
 }
 
-void ToggleCard() {
+void ToggleCard(HWND anchorWnd) {
     if (g_cardVisible) {
+        bool sameAnchor = (anchorWnd && anchorWnd == g_cardAnchorWnd);
         HideCard();
+        if (sameAnchor) return;
+    }
+    if (GetTickCount64() - g_cardClosedTick < 250 && (!anchorWnd || anchorWnd == g_cardAnchorWnd)) {
         return;
     }
-    if (GetTickCount64() - g_cardClosedTick < 250) {
-        return;
-    }
-    ShowCard();
+    ShowCard(anchorWnd);
 }
 
 bool CoveredByOtherSibling(HWND w) {
@@ -1030,6 +1094,148 @@ bool CoveredByOtherSibling(HWND w) {
     return false;
 }
 
+bool IsXamlTaskbar(HWND bar) {
+    return FindWindowExW(bar, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr) != nullptr;
+}
+
+IUIAutomationCondition* MakeStringCondition(IUIAutomation* uia, PROPERTYID prop, const wchar_t* value) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = SysAllocString(value);
+    IUIAutomationCondition* cond = nullptr;
+    if (v.bstrVal) {
+        uia->CreatePropertyCondition(prop, v, &cond);
+    }
+    VariantClear(&v);
+    return cond;
+}
+
+SecondarySpan MeasureSecondarySpan(IUIAutomation* uia, HWND bar) {
+    SecondarySpan s{};
+    s.bar = bar;
+    RECT br{};
+    ComPtr<IUIAutomationElement> root;
+    if (!GetWindowRect(bar, &br) || FAILED(uia->ElementFromHandle(bar, root.GetAddressOf())) || !root) {
+        return s;
+    }
+    s.measured = true;
+    s.rtl = (GetWindowLongW(bar, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    auto inBar = [&](const RECT& r) {
+        return r.right > r.left && r.left >= br.left && r.right <= br.right;
+    };
+
+    ComPtr<IUIAutomationCondition> clockCond;
+    clockCond.Attach(MakeStringCondition(uia, UIA_AutomationIdPropertyId, L"SystemTrayIcon"));
+    if (clockCond) {
+        ComPtr<IUIAutomationElementArray> all;
+        int n = 0;
+        if (SUCCEEDED(root->FindAll(TreeScope_Descendants, clockCond.Get(), all.GetAddressOf())) &&
+            all && SUCCEEDED(all->get_Length(&n))) {
+            for (int i = 0; i < n; ++i) {
+                ComPtr<IUIAutomationElement> el;
+                RECT r{};
+                if (SUCCEEDED(all->GetElement(i, el.GetAddressOf())) && el &&
+                    SUCCEEDED(el->get_CurrentBoundingRectangle(&r)) && inBar(r)) {
+                    if (!s.hasClock || r.left < s.clockLeft) s.clockLeft = r.left;
+                    if (!s.hasClock || r.right > s.clockRight) s.clockRight = r.right;
+                    s.hasClock = true;
+                }
+            }
+        }
+    }
+
+    ComPtr<IUIAutomationCondition> wbCond;
+    wbCond.Attach(MakeStringCondition(uia, UIA_AutomationIdPropertyId, L"WidgetsButton"));
+    if (wbCond) {
+        ComPtr<IUIAutomationElement> wbEl;
+        RECT r{};
+        if (SUCCEEDED(root->FindFirst(TreeScope_Descendants, wbCond.Get(), wbEl.GetAddressOf())) && wbEl &&
+            SUCCEEDED(wbEl->get_CurrentBoundingRectangle(&r)) && inBar(r)) {
+            s.widgets = r;
+            s.hasWidgets = true;
+        }
+    }
+
+    ComPtr<IUIAutomationCondition> taskCond;
+    taskCond.Attach(MakeStringCondition(uia, UIA_ClassNamePropertyId, L"Taskbar.TaskListButtonAutomationPeer"));
+    if (taskCond) {
+        ComPtr<IUIAutomationElementArray> all;
+        int n = 0;
+        if (SUCCEEDED(root->FindAll(TreeScope_Descendants, taskCond.Get(), all.GetAddressOf())) &&
+            all && SUCCEEDED(all->get_Length(&n))) {
+            for (int i = 0; i < n; ++i) {
+                ComPtr<IUIAutomationElement> el;
+                RECT r{};
+                if (SUCCEEDED(all->GetElement(i, el.GetAddressOf())) && el &&
+                    SUCCEEDED(el->get_CurrentBoundingRectangle(&r)) && inBar(r)) {
+                    if ((!s.hasClock || r.right <= s.clockLeft) &&
+                        (!s.hasWidgets || r.right <= s.widgets.left) &&
+                        (!s.hasTasks || r.right > s.tasksRight)) {
+                        s.tasksRight = r.right;
+                        s.hasTasks = true;
+                    }
+                    if (s.rtl && (!s.hasClock || r.left >= s.clockRight) &&
+                        (!s.hasWidgets || r.left >= s.widgets.right) &&
+                        (!s.hasRtlTasks || r.left < s.rtlTasksLeft)) {
+                        s.rtlTasksLeft = r.left;
+                        s.hasRtlTasks = true;
+                    }
+                }
+            }
+        }
+    }
+
+    return s;
+}
+
+bool SpansDiffer(const std::vector<SecondarySpan>& a, const std::vector<SecondarySpan>& b) {
+    if (a.size() != b.size()) return true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].bar != b[i].bar || a[i].measured != b[i].measured ||
+            a[i].hasClock != b[i].hasClock || a[i].clockLeft != b[i].clockLeft || a[i].clockRight != b[i].clockRight ||
+            a[i].hasWidgets != b[i].hasWidgets || memcmp(&a[i].widgets, &b[i].widgets, sizeof(RECT)) != 0 ||
+            a[i].hasTasks != b[i].hasTasks || a[i].tasksRight != b[i].tasksRight ||
+            a[i].hasRtlTasks != b[i].hasRtlTasks || a[i].rtlTasksLeft != b[i].rtlTasksLeft) {
+            return true;
+        }
+    }
+    return false;
+}
+
+DWORD WINAPI UiaThreadProc(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IUIAutomation> uia;
+    CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(uia.GetAddressOf()));
+
+    while (!InterlockedCompareExchange(&g_uiaStop, 0, 0)) {
+        std::vector<SecondarySpan> measured;
+        if (uia && g_settings.allMonitors) {
+            for (HWND tb = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); tb;
+                 tb = FindWindowExW(nullptr, tb, L"Shell_SecondaryTrayWnd", nullptr)) {
+                if (IsWindowVisible(tb) && IsXamlTaskbar(tb)) {
+                    measured.push_back(MeasureSecondarySpan(uia.Get(), tb));
+                }
+            }
+        }
+
+        bool changed = false;
+        AcquireSRWLockExclusive(&g_spanLock);
+        changed = SpansDiffer(g_secSpans, measured);
+        g_secSpans = std::move(measured);
+        ReleaseSRWLockExclusive(&g_spanLock);
+
+        if (changed && g_hostWnd) {
+            PostMessageW(g_hostWnd, WM_REFRESH_LAYOUT, 0, 0);
+        }
+        WaitForSingleObject(g_uiaWake, 1500);
+    }
+
+    uia.Reset();
+    CoUninitialize();
+    return 0;
+}
+
 HWND FindPrimaryTaskbar() {
     // Prefer the visible Explorer Shell_TrayWnd (same rule as BatteryHub when docks create secondary Shell_TrayWnd).
     for (HWND t = FindWindowExW(nullptr, nullptr, L"Shell_TrayWnd", nullptr); t;
@@ -1039,106 +1245,212 @@ HWND FindPrimaryTaskbar() {
     return FindWindowW(L"Shell_TrayWnd", nullptr);
 }
 
-void DestroyWidget() {
-    if (g_tooltipWnd) {
-        DestroyWindow(g_tooltipWnd);
-        g_tooltipWnd = nullptr;
+BarWidget* FindWidgetByHwnd(HWND hwnd) {
+    for (auto& w : g_widgets) {
+        if (w.wnd == hwnd) return &w;
     }
-    if (g_widgetWnd) {
-        DestroyWindow(g_widgetWnd);
-        g_widgetWnd = nullptr;
-    }
-    g_taskbar = nullptr;
-    g_widgetSize = {};
-    g_lastPlacedSize = {};
-    g_lastPos = { INT_MIN, INT_MIN };
-    g_lastBarH = 0;
-    g_widgetVisible = false;
-    g_hover = false;
+    return nullptr;
 }
 
-bool EnsureWidgetCreated() {
-    HWND tb = FindPrimaryTaskbar();
-    if (!tb || !IsWindow(tb)) {
-        DestroyWidget();
-        return false;
+void DestroyBarWidget(BarWidget& w) {
+    if (g_cardAnchorWnd == w.wnd) {
+        HideCard();
+        g_cardAnchorWnd = nullptr;
     }
-    if (g_widgetWnd && IsWindow(g_widgetWnd) && g_taskbar == tb) {
-        return true;
+    if (w.tooltip) {
+        DestroyWindow(w.tooltip);
+        w.tooltip = nullptr;
     }
-    DestroyWidget();
-    g_taskbar = tb;
-    UINT barDpi = GetDpiForWindow(tb);
-    if (barDpi > 0) g_dpi = static_cast<int>(barDpi);
+    if (w.wnd) {
+        DestroyWindow(w.wnd);
+        w.wnd = nullptr;
+    }
+}
 
-    g_widgetWnd = CreateWindowExW(
+void DestroyAllWidgets() {
+    for (auto& w : g_widgets) {
+        DestroyBarWidget(w);
+    }
+    g_widgets.clear();
+}
+
+bool CreateBarWidget(HWND bar, bool primary, BarWidget& out) {
+    out = BarWidget{};
+    out.bar     = bar;
+    out.primary = primary;
+    UINT barDpi = GetDpiForWindow(bar);
+    out.dpi     = barDpi > 0 ? static_cast<int>(barDpi) : 96;
+
+    out.wnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_NOACTIVATE,
         kWidgetClass, L"NetSpeedBar",
         WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, 1, 1,
-        tb, nullptr, g_inst, nullptr);
-    if (!g_widgetWnd) {
-        g_taskbar = nullptr;
-        return false;
-    }
+        bar, nullptr, g_inst, nullptr);
+    if (!out.wnd) return false;
 
-    g_tooltipWnd = CreateWindowExW(
+    out.tooltip = CreateWindowExW(
         WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
         WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-        g_widgetWnd, nullptr, g_inst, nullptr);
-    if (g_tooltipWnd) {
-        SendMessageW(g_tooltipWnd, TTM_SETMAXTIPWIDTH, 0, 400);
+        out.wnd, nullptr, g_inst, nullptr);
+    if (out.tooltip) {
+        SendMessageW(out.tooltip, TTM_SETMAXTIPWIDTH, 0, 400);
         TOOLINFOW ti{};
         ti.cbSize   = sizeof(ti);
         ti.uFlags   = TTF_IDISHWND | TTF_SUBCLASS;
-        ti.hwnd     = g_widgetWnd;
-        ti.uId      = reinterpret_cast<UINT_PTR>(g_widgetWnd);
+        ti.hwnd     = out.wnd;
+        ti.uId      = reinterpret_cast<UINT_PTR>(out.wnd);
         ti.lpszText = const_cast<wchar_t*>(L"NetSpeedBar");
-        SendMessageW(g_tooltipWnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(out.tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
     }
 
-    PaintWidget();
-    UpdateTooltipText();
+    PaintBarWidget(out);
+    UpdateBarTooltip(out, BuildTooltipString());
     return true;
 }
 
-void RepositionWidget() {
-    if (!EnsureWidgetCreated()) return;
+void SyncAllWidgets() {
+    struct Target {
+        HWND bar;
+        bool primary;
+    };
+    std::vector<Target> targets;
+    HWND primary = FindPrimaryTaskbar();
+    if (primary && IsWindow(primary)) {
+        targets.push_back({ primary, true });
+    }
+    if (g_settings.allMonitors) {
+        for (HWND tb = FindWindowExW(nullptr, nullptr, L"Shell_SecondaryTrayWnd", nullptr); tb;
+             tb = FindWindowExW(nullptr, tb, L"Shell_SecondaryTrayWnd", nullptr)) {
+            if (IsWindow(tb)) {
+                targets.push_back({ tb, false });
+            }
+        }
+    }
+
+    // Remove widgets whose taskbar vanished or is no longer wanted.
+    for (size_t i = g_widgets.size(); i-- > 0;) {
+        bool keep = false;
+        for (const auto& t : targets) {
+            if (g_widgets[i].bar == t.bar && g_widgets[i].primary == t.primary &&
+                g_widgets[i].wnd && IsWindow(g_widgets[i].wnd)) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            DestroyBarWidget(g_widgets[i]);
+            g_widgets.erase(g_widgets.begin() + static_cast<ptrdiff_t>(i));
+        }
+    }
+
+    // Add newly appeared taskbars.
+    bool addedSecondary = false;
+    for (const auto& t : targets) {
+        bool exists = false;
+        for (const auto& w : g_widgets) {
+            if (w.bar == t.bar) { exists = true; break; }
+        }
+        if (!exists) {
+            BarWidget bw;
+            if (CreateBarWidget(t.bar, t.primary, bw)) {
+                g_widgets.push_back(bw);
+                if (!t.primary) addedSecondary = true;
+            }
+        }
+    }
+    if (addedSecondary && g_uiaWake) {
+        SetEvent(g_uiaWake);
+    }
+}
+
+void HideBarWidget(BarWidget& w) {
+    if (w.visible) {
+        ShowWindow(w.wnd, SW_HIDE);
+        w.visible = false;
+    }
+}
+
+void RepositionBarWidget(BarWidget& w) {
+    if (!w.wnd || !w.bar || !IsWindow(w.bar)) return;
 
     RECT bar{};
-    if (!GetWindowRect(g_taskbar, &bar) || bar.right <= bar.left || bar.bottom <= bar.top) return;
+    if (!GetWindowRect(w.bar, &bar) || bar.right <= bar.left || bar.bottom <= bar.top) {
+        HideBarWidget(w);
+        return;
+    }
 
     // Only support horizontal taskbars (bottom/top); hide cleanly if docked vertically.
     if ((bar.bottom - bar.top) > (bar.right - bar.left)) {
-        if (g_widgetVisible) {
-            ShowWindow(g_widgetWnd, SW_HIDE);
-            g_widgetVisible = false;
-        }
+        HideBarWidget(w);
         return;
     }
 
     int barH = static_cast<int>(bar.bottom - bar.top);
-    UINT barDpi = GetDpiForWindow(g_taskbar);
+    UINT barDpi = GetDpiForWindow(w.bar);
     int newDpi = barDpi > 0 ? static_cast<int>(barDpi) : 96;
-    if (newDpi != g_dpi || barH != g_lastBarH || g_widgetSize.cx <= 0) {
-        g_dpi = newDpi;
-        g_lastBarH = barH;
-        PaintWidget();
+    if (newDpi != w.dpi || barH != w.lastBarH || w.size.cx <= 0) {
+        w.dpi = newDpi;
+        w.lastBarH = barH;
+        PaintBarWidget(w);
     }
-    if (g_widgetSize.cx <= 0 || g_widgetSize.cy <= 0) return;
+    if (w.size.cx <= 0 || w.size.cy <= 0) return;
 
-    HWND tray = FindWindowExW(g_taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+    bool rtl = (GetWindowLongW(w.bar, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+    int edge = 0;
+    int trayEdge = 0;
+    bool known = false;
+    int minLeft = bar.left + Px(48, w.dpi);
+    int maxRight = bar.right;
+
+    HWND tray = FindWindowExW(w.bar, nullptr, L"TrayNotifyWnd", nullptr);
     RECT tr{};
-    if (!tray || !IsWindowVisible(tray) || !GetWindowRect(tray, &tr) || tr.right <= tr.left) return;
+    if (tray && IsWindowVisible(tray) && GetWindowRect(tray, &tr) && tr.right > tr.left) {
+        edge = trayEdge = rtl ? tr.right : tr.left;
+        known = true;
+    } else if (!w.primary) {
+        if (!IsXamlTaskbar(w.bar)) {
+            HWND clock = FindWindowExW(w.bar, nullptr, L"ClockButton", nullptr);
+            RECT cr{};
+            edge = (clock && IsWindowVisible(clock) && GetWindowRect(clock, &cr))
+                ? (rtl ? cr.right : cr.left)
+                : (rtl ? bar.left + Px(8, w.dpi) : bar.right - Px(8, w.dpi));
+            trayEdge = edge;
+            known = true;
+        } else {
+            AcquireSRWLockShared(&g_spanLock);
+            for (const auto& s : g_secSpans) {
+                if (s.bar == w.bar && s.measured) {
+                    edge = s.hasClock ? (rtl ? s.clockRight : s.clockLeft)
+                                      : (rtl ? bar.left + Px(8, w.dpi) : bar.right - Px(8, w.dpi));
+                    trayEdge = edge;
+                    if (s.hasWidgets) {
+                        if (!rtl && s.widgets.left < edge && s.widgets.right > edge - w.size.cx - Px(8, w.dpi)) {
+                            edge = s.widgets.left;
+                        } else if (rtl && s.widgets.right > edge && s.widgets.left < edge + w.size.cx + Px(8, w.dpi)) {
+                            edge = s.widgets.right;
+                        }
+                    }
+                    if (!rtl && s.hasTasks) minLeft = std::max(minLeft, s.tasksRight + Px(4, w.dpi));
+                    if (rtl && s.hasRtlTasks) maxRight = std::min(maxRight, s.rtlTasksLeft - Px(4, w.dpi));
+                    known = true;
+                    break;
+                }
+            }
+            ReleaseSRWLockShared(&g_spanLock);
+        }
+    }
 
-    bool rtl = (GetWindowLongW(g_taskbar, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
-    int edge = rtl ? tr.right : tr.left;
+    if (!known) {
+        HideBarWidget(w);
+        return;
+    }
 
     // Step past Windows 10 News & Interests / Weather if present.
     if (!rtl) {
         for (const wchar_t* cls : { L"ShellFeedsTaskbarViewWindow", L"DynamicContent2" }) {
-            HWND feeds = FindWindowExW(g_taskbar, nullptr, cls, nullptr);
+            HWND feeds = FindWindowExW(w.bar, nullptr, cls, nullptr);
             RECT fr{};
             if (feeds && IsWindowVisible(feeds) && GetWindowRect(feeds, &fr) && fr.right > fr.left && fr.left < edge) {
                 edge = fr.left;
@@ -1146,21 +1458,22 @@ void RepositionWidget() {
         }
     }
 
-    // If configured to sit left of BatteryHub, find BatteryHub's strip(s) on this taskbar and dock next to them.
-    if (g_settings.posMode == PosMode::LeftOfBatteryHub) {
+    // Dock left of BatteryHub when configured, and always on secondary taskbars (BatteryHub mirrors don't yield to other widgets).
+    if (g_settings.posMode == PosMode::LeftOfBatteryHub || !w.primary) {
         for (const wchar_t* bhCls : { L"WirelessBatteryWidget", L"WirelessBatteryNowPlaying" }) {
-            for (HWND bh = FindWindowExW(g_taskbar, nullptr, bhCls, nullptr); bh;
-                 bh = FindWindowExW(g_taskbar, bh, bhCls, nullptr)) {
+            for (HWND bh = FindWindowExW(w.bar, nullptr, bhCls, nullptr); bh;
+                 bh = FindWindowExW(w.bar, bh, bhCls, nullptr)) {
                 if (!IsWindowVisible(bh)) continue;
                 RECT br{};
                 if (!GetWindowRect(bh, &br) || br.right <= br.left) continue;
                 if (!rtl) {
-                    // Only anchor against BatteryHub strips docked on the tray side (not FarLeft/AfterApps).
-                    if (br.left < edge && br.right <= tr.left + Px(8) && br.left > bar.left + (bar.right - bar.left) / 2) {
+                    if (br.left < edge && br.right <= trayEdge + Px(8, w.dpi) &&
+                        br.left > bar.left + (bar.right - bar.left) / 2) {
                         edge = br.left;
                     }
                 } else {
-                    if (br.right > edge && br.left >= tr.right - Px(8) && br.right < bar.right - (bar.right - bar.left) / 2) {
+                    if (br.right > edge && br.left >= trayEdge - Px(8, w.dpi) &&
+                        br.right < bar.right - (bar.right - bar.left) / 2) {
                         edge = br.right;
                     }
                 }
@@ -1168,32 +1481,36 @@ void RepositionWidget() {
         }
     }
 
-    int gap = Px(4);
-    int screenLeft = rtl ? (edge + gap) : (edge - g_widgetSize.cx - gap);
+    int gap = Px(4, w.dpi);
+    int screenLeft = rtl ? (edge + gap) : (edge - w.size.cx - gap);
 
-    // Avoid overlapping Start button / far edge.
-    if (screenLeft < bar.left + Px(48) || screenLeft + g_widgetSize.cx > bar.right) {
-        if (g_widgetVisible) {
-            ShowWindow(g_widgetWnd, SW_HIDE);
-            g_widgetVisible = false;
-        }
+    // Avoid overlapping Start button / task buttons / far edge.
+    if (screenLeft < minLeft || screenLeft + w.size.cx > maxRight) {
+        HideBarWidget(w);
         return;
     }
 
-    POINT clientPt{ rtl ? (screenLeft + g_widgetSize.cx) : screenLeft, bar.top };
-    ScreenToClient(g_taskbar, &clientPt);
+    POINT clientPt{ rtl ? (screenLeft + w.size.cx) : screenLeft, bar.top };
+    ScreenToClient(w.bar, &clientPt);
 
-    bool needRaise = CoveredByOtherSibling(g_widgetWnd);
-    if (g_widgetVisible && clientPt.x == g_lastPos.x && clientPt.y == g_lastPos.y &&
-        g_widgetSize.cx == g_lastPlacedSize.cx && g_widgetSize.cy == g_lastPlacedSize.cy && !needRaise) {
+    bool needRaise = CoveredByOtherSibling(w.wnd);
+    if (w.visible && clientPt.x == w.lastPos.x && clientPt.y == w.lastPos.y &&
+        w.size.cx == w.lastPlacedSz.cx && w.size.cy == w.lastPlacedSz.cy && !needRaise) {
         return;
     }
 
-    g_lastPos = clientPt;
-    g_lastPlacedSize = g_widgetSize;
-    g_widgetVisible = true;
-    SetWindowPos(g_widgetWnd, HWND_TOP, clientPt.x, clientPt.y, g_widgetSize.cx, g_widgetSize.cy,
+    w.lastPos = clientPt;
+    w.lastPlacedSz = w.size;
+    w.visible = true;
+    SetWindowPos(w.wnd, HWND_TOP, clientPt.x, clientPt.y, w.size.cx, w.size.cy,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+void RepositionAllWidgets() {
+    SyncAllWidgets();
+    for (auto& w : g_widgets) {
+        RepositionBarWidget(w);
+    }
 }
 
 HICON CreateTrayIcon() {
@@ -1298,6 +1615,7 @@ void ShowContextMenu(HWND owner) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(unitSub), L"Units");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ramSub), L"RAM");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(posSub), L"Position");
+    AppendMenuW(menu, MF_STRING | (g_settings.allMonitors ? MF_CHECKED : 0), IDM_ALL_MONITORS, L"Show on All Monitors");
     AppendMenuW(menu, MF_STRING | (g_settings.coloredArrows ? MF_CHECKED : 0), IDM_COLORED_ARROWS, L"Colored Accents");
     AppendMenuW(menu, MF_STRING | (g_settings.showTrayIcon ? MF_CHECKED : 0), IDM_SHOW_TRAY, L"Show Tray Icon");
     AppendMenuW(menu, MF_STRING | (IsAutostartEnabled() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
@@ -1317,58 +1635,67 @@ void ShowContextMenu(HWND owner) {
         case IDM_UNIT_BYTES:
             g_settings.unitBits = false;
             WriteRegDword(L"UnitBits", 0);
-            PaintWidget();
-            UpdateTooltipText();
-            RepositionWidget();
+            PaintAllWidgets();
+            UpdateAllTooltips();
+            RepositionAllWidgets();
+            if (g_cardVisible) PaintCard();
             break;
         case IDM_UNIT_BITS:
             g_settings.unitBits = true;
             WriteRegDword(L"UnitBits", 1);
-            PaintWidget();
-            UpdateTooltipText();
-            RepositionWidget();
+            PaintAllWidgets();
+            UpdateAllTooltips();
+            RepositionAllWidgets();
+            if (g_cardVisible) PaintCard();
             break;
         case IDM_SHOW_RAM:
             g_settings.showRam = !g_settings.showRam;
             WriteRegDword(L"ShowRam", g_settings.showRam ? 1 : 0);
-            PaintWidget();
-            UpdateTooltipText();
-            RepositionWidget();
+            PaintAllWidgets();
+            UpdateAllTooltips();
+            RepositionAllWidgets();
             break;
         case IDM_RAM_PERCENT:
             g_settings.ramMode = RamMode::Percent;
             g_settings.showRam = true;
             WriteRegDword(L"RamMode", 0);
             WriteRegDword(L"ShowRam", 1);
-            PaintWidget();
-            UpdateTooltipText();
-            RepositionWidget();
+            PaintAllWidgets();
+            UpdateAllTooltips();
+            RepositionAllWidgets();
             break;
         case IDM_RAM_GB:
             g_settings.ramMode = RamMode::UsedGB;
             g_settings.showRam = true;
             WriteRegDword(L"RamMode", 1);
             WriteRegDword(L"ShowRam", 1);
-            PaintWidget();
-            UpdateTooltipText();
-            RepositionWidget();
+            PaintAllWidgets();
+            UpdateAllTooltips();
+            RepositionAllWidgets();
             break;
         case IDM_POS_LEFT_BATTERY:
             g_settings.posMode = PosMode::LeftOfBatteryHub;
             WriteRegDword(L"PosMode", 0);
-            g_lastPos = { INT_MIN, INT_MIN };
-            RepositionWidget();
+            for (auto& w : g_widgets) w.lastPos = { INT_MIN, INT_MIN };
+            RepositionAllWidgets();
             break;
         case IDM_POS_NEXT_TRAY:
             g_settings.posMode = PosMode::NextToTray;
             WriteRegDword(L"PosMode", 1);
-            g_lastPos = { INT_MIN, INT_MIN };
-            RepositionWidget();
+            for (auto& w : g_widgets) w.lastPos = { INT_MIN, INT_MIN };
+            RepositionAllWidgets();
+            break;
+        case IDM_ALL_MONITORS:
+            g_settings.allMonitors = !g_settings.allMonitors;
+            WriteRegDword(L"AllMonitors", g_settings.allMonitors ? 1 : 0);
+            if (g_settings.allMonitors && g_uiaWake) SetEvent(g_uiaWake);
+            RepositionAllWidgets();
             break;
         case IDM_COLORED_ARROWS:
             g_settings.coloredArrows = !g_settings.coloredArrows;
             WriteRegDword(L"ColoredArrows", g_settings.coloredArrows ? 1 : 0);
-            PaintWidget();
+            PaintAllWidgets();
+            if (g_cardVisible) PaintCard();
             break;
         case IDM_SHOW_TRAY:
             g_settings.showTrayIcon = !g_settings.showTrayIcon;
@@ -1381,7 +1708,8 @@ void ShowContextMenu(HWND owner) {
         case IDM_RESET_TOTALS:
             g_stats.totalDown = 0;
             g_stats.totalUp   = 0;
-            UpdateTooltipText();
+            UpdateAllTooltips();
+            if (g_cardVisible) PaintCard();
             break;
         case IDM_EXIT:
             PostQuitMessage(0);
@@ -1409,23 +1737,24 @@ LRESULT CALLBACK CardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 }
 
 LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    BarWidget* w = FindWidgetByHwnd(hwnd);
     switch (msg) {
         case WM_MOUSEMOVE:
-            if (!g_hover) {
-                g_hover = true;
+            if (w && !w->hover) {
+                w->hover = true;
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
-                PaintWidget();
+                PaintBarWidget(*w);
             }
             return 0;
         case WM_MOUSELEAVE:
-            if (g_hover) {
-                g_hover = false;
-                PaintWidget();
+            if (w && w->hover) {
+                w->hover = false;
+                PaintBarWidget(*w);
             }
             return 0;
         case WM_LBUTTONUP:
-            ToggleCard();
+            ToggleCard(hwnd);
             return 0;
         case WM_RBUTTONUP:
             HideCard();
@@ -1439,37 +1768,43 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_taskbarCreatedMsg && g_taskbarCreatedMsg != 0) {
         HideCard();
-        DestroyWidget();
+        DestroyAllWidgets();
         g_trayAdded = false;
         SyncTrayIcon();
-        RepositionWidget();
+        RepositionAllWidgets();
+        if (g_uiaWake) SetEvent(g_uiaWake);
         return 0;
     }
     switch (msg) {
+        case WM_REFRESH_LAYOUT:
+            RepositionAllWidgets();
+            return 0;
         case WM_TIMER:
             if (wParam == kTimerSample) {
                 SampleNetwork();
-                PaintWidget();
-                UpdateTooltipText();
-                RepositionWidget();
+                PaintAllWidgets();
+                UpdateAllTooltips();
+                RepositionAllWidgets();
                 if (g_cardVisible) PaintCard();
             } else if (wParam == kTimerLayout) {
-                RepositionWidget();
+                RepositionAllWidgets();
             }
             return 0;
         case WM_SETTINGCHANGE:
             RefreshTheme();
-            PaintWidget();
+            PaintAllWidgets();
             if (g_cardVisible) PaintCard();
             return 0;
         case WM_DISPLAYCHANGE:
-            g_lastPos = { INT_MIN, INT_MIN };
-            RepositionWidget();
+            for (auto& w : g_widgets) w.lastPos = { INT_MIN, INT_MIN };
+            if (g_uiaWake) SetEvent(g_uiaWake);
+            RepositionAllWidgets();
             if (g_cardVisible) PaintCard();
             return 0;
         case WM_TRAYICON:
             if (LOWORD(lParam) == WM_LBUTTONUP) {
-                ToggleCard();
+                HWND primaryWnd = (!g_widgets.empty() ? g_widgets[0].wnd : nullptr);
+                ToggleCard(primaryWnd);
             } else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
                 HideCard();
                 ShowContextMenu(hwnd);
@@ -1478,12 +1813,23 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_DESTROY:
             KillTimer(hwnd, kTimerSample);
             KillTimer(hwnd, kTimerLayout);
+            InterlockedExchange(&g_uiaStop, 1);
+            if (g_uiaWake) SetEvent(g_uiaWake);
+            if (g_uiaThread) {
+                WaitForSingleObject(g_uiaThread, 1500);
+                CloseHandle(g_uiaThread);
+                g_uiaThread = nullptr;
+            }
+            if (g_uiaWake) {
+                CloseHandle(g_uiaWake);
+                g_uiaWake = nullptr;
+            }
             if (g_cardWnd) {
                 DestroyWindow(g_cardWnd);
                 g_cardWnd = nullptr;
                 g_cardVisible = false;
             }
-            DestroyWidget();
+            DestroyAllWidgets();
             if (g_trayAdded) {
                 NOTIFYICONDATAW nid{};
                 nid.cbSize = sizeof(nid);
@@ -1559,9 +1905,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
+    g_uiaWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_uiaThread = CreateThread(nullptr, 0, UiaThreadProc, nullptr, 0, nullptr);
+
     SampleNetwork();
     SyncTrayIcon();
-    RepositionWidget();
+    RepositionAllWidgets();
 
     SetTimer(g_hostWnd, kTimerSample, 1000, nullptr);
     SetTimer(g_hostWnd, kTimerLayout, 400, nullptr);
